@@ -1,0 +1,548 @@
+namespace qrcode
+
+// QR Code encoder (ISO/IEC 18004), byte mode, versions 1-10.
+// Pure Blood: caps: [], zero FFI, zero unsafe. Callers own all I/O;
+// pass payload bytes as `[u8]` and render the returned module matrix.
+
+pub const MIN_VERSION: u64 = 1
+pub const MAX_VERSION: u64 = 10
+// Largest payload that fits any supported symbol (version 10, level L).
+pub const MAX_INPUT: u64 = 271
+pub const MAX_SCALE: u64 = 64
+pub const MAX_BORDER: u64 = 16
+
+@derive(Copy, Eq, Show) pub enum Level { L, M, Q, H }
+
+@derive(Copy, Eq, Show) pub enum Error {
+    Empty,
+    TooLong { len: u64, max: u64 },
+    InvalidVersion { version: u64 },
+    InvalidRender { scale: u64, border: u64 },
+}
+
+pub struct Code {
+    pub version: u64,
+    pub size: u64,
+    pub level: Level,
+    pub mask: u64,
+    /// Row-major modules, `size * size` entries; true is dark.
+    pub modules: Vec<bool>,
+}
+
+pub fn Code.get(c: Code, x: u64, y: u64) -> bool {
+    if x >= c.size { return false }
+    if y >= c.size { return false }
+    c.modules[y * c.size + x]
+}
+
+// Byte-mode payload capacity of one symbol, in bytes.
+pub fn capacity(version: u64, level: Level) -> u64 fails { Error } {
+    if version < MIN_VERSION { fail Error.InvalidVersion { version: version } }
+    if version > MAX_VERSION { fail Error.InvalidVersion { version: version } }
+    let bits = data_codewords(version, level) * 8
+    (bits - 4 - char_count_bits(version)) / 8
+}
+
+pub fn max_bytes(level: Level) -> u64 {
+    capacity(MAX_VERSION, level) ?? 0
+}
+
+// Encode at the smallest version (1-10) that fits.
+pub fn encode(data: [u8], level: Level) -> Code fails { Error } {
+    if data.len() == 0 { fail Error.Empty }
+    if data.len() > MAX_INPUT { fail Error.TooLong { len: data.len(), max: MAX_INPUT } }
+    for version in MIN_VERSION..=MAX_VERSION {
+        if data.len() <= capacity(version, level)? {
+            return encode_at_version(data, level, version)?
+        }
+    }
+    fail Error.TooLong { len: data.len(), max: max_bytes(level) }
+}
+
+pub fn encode_text(text: str, level: Level) -> Code fails { Error } {
+    encode(std.bytes.of_str(text).view_of(), level)?
+}
+
+pub fn encode_at_version(data: [u8], level: Level, version: u64) -> Code fails { Error } {
+    if data.len() == 0 { fail Error.Empty }
+    let cap = capacity(version, level)?
+    if data.len() > cap { fail Error.TooLong { len: data.len(), max: cap } }
+    let codewords = final_codewords(data, level, version)
+    let canvas = draw_base(version)
+    draw_codewords(mut canvas, codewords.view_of())
+    let best = choose_mask(mut canvas, level)
+    Code { version: version, size: canvas.size, level: level, mask: best, modules: canvas.modules }
+}
+
+// Standalone SVG document string. `scale` is pixels per module,
+// `border` is the quiet zone in modules.
+pub fn Code.to_svg(c: Code, scale: u64, border: u64) -> str fails { Error } {
+    if scale == 0 { fail Error.InvalidRender { scale: scale, border: border } }
+    if scale > MAX_SCALE { fail Error.InvalidRender { scale: scale, border: border } }
+    if border > MAX_BORDER { fail Error.InvalidRender { scale: scale, border: border } }
+    let dim = (c.size + border * 2) * scale
+    let s = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${dim} ${dim}\" width=\"${dim}\" height=\"${dim}\">"
+    s.push("<rect width=\"100%\" height=\"100%\" fill=\"#fff\"/><path fill=\"#000\" d=\"")
+    for y in 0..c.size {
+        for x in 0..c.size {
+            if c.get(x, y) {
+                let px = (x + border) * scale
+                let py = (y + border) * scale
+                s.push("M${px} ${py}h${scale}v${scale}h-${scale}z")
+            }
+        }
+    }
+    s.push("\"/></svg>")
+    s
+}
+
+// Terminal rendering: two-character cells, `border` quiet-zone modules.
+pub fn Code.to_terminal(c: Code, border: u64) -> str fails { Error } {
+    if border > MAX_BORDER { fail Error.InvalidRender { scale: 1, border: border } }
+    let s = ""
+    let total = c.size + border * 2
+    for y in 0..total {
+        for x in 0..total {
+            let dark = if x >= border && y >= border { c.get(x - border, y - border) } else { false }
+            if dark { s.push("██") } else { s.push("  ") }
+        }
+        s.push("\n")
+    }
+    s
+}
+
+priv fn char_count_bits(version: u64) -> u64 {
+    if version <= 9 { 8 } else { 16 }
+}
+
+priv fn raw_data_modules(version: u64) -> u64 {
+    let result = (16 * version + 128) * version + 64
+    if version >= 2 {
+        let num_align = version / 7 + 2
+        result = result - ((25 * num_align - 10) * num_align - 55)
+        if version >= 7 { result = result - 36 }
+    }
+    result
+}
+
+priv fn data_codewords(version: u64, level: Level) -> u64 {
+    raw_data_modules(version) / 8 - ecc_per_block(version, level) * num_blocks(version, level)
+}
+
+priv fn append_bits(mut bits: Vec<bool>, value: u64, len: u64) {
+    for i in 0..len {
+        let shift = len - 1 - i
+        bits.push(((value >> shift) & 1) == 1)
+    }
+}
+
+priv fn data_bytes(data: [u8], level: Level, version: u64) -> Vec<u8> {
+    let capacity_bits = data_codewords(version, level) * 8
+    let bits = Vec<bool>.new()
+    append_bits(mut bits, 0b0100, 4)
+    append_bits(mut bits, data.len(), char_count_bits(version))
+    for i in 0..data.len() {
+        append_bits(mut bits, data[i].to_u64(), 8)
+    }
+    let terminator = std.num.min(4, capacity_bits - bits.len())
+    append_bits(mut bits, 0, terminator)
+    let rem = bits.len() % 8
+    if rem != 0 { append_bits(mut bits, 0, 8 - rem) }
+    let out = Vec<u8>.new()
+    let pad: u64 = 0xEC
+    loop {
+        if bits.len() >= capacity_bits { break }
+        append_bits(mut bits, pad, 8)
+        pad = if pad == 0xEC { 0x11 } else { 0xEC }
+    }
+    for i in 0..(bits.len() / 8) {
+        let byte: u64 = 0
+        for j in 0..8 {
+            byte = (byte << 1) | if bits[i * 8 + j] { 1 } else { 0 }
+        }
+        out.push(byte.to_u8())
+    }
+    out
+}
+
+priv fn gf_mul(x: u64, y: u64) -> u64 {
+    let z: u64 = 0
+    for i in 0..8 {
+        z = (z << 1) ^ (((z >> 7) & 1) * 0x11D)
+        if ((y >> (7 - i)) & 1) == 1 { z = z ^ x }
+    }
+    z
+}
+
+priv fn rs_divisor(degree: u64) -> Vec<u8> {
+    let result = Vec<u8>.filled(degree - 1, 0)
+    result.push(1)
+    let root: u64 = 1
+    for _i in 0..degree {
+        for j in 0..result.len() {
+            result[j] = gf_mul(result[j].to_u64(), root).to_u8()
+            if j + 1 < result.len() {
+                result[j] = result[j] ^ result[j + 1]
+            }
+        }
+        root = gf_mul(root, 0x02)
+    }
+    result
+}
+
+priv fn rs_remainder(data: [u8], divisor: [u8]) -> Vec<u8> {
+    let result = Vec<u8>.filled(divisor.len(), 0)
+    for i in 0..data.len() {
+        let factor = (data[i] ^ result[0]).to_u64()
+        for j in 0..(result.len() - 1) {
+            result[j] = result[j + 1]
+        }
+        result[result.len() - 1] = 0
+        for j in 0..result.len() {
+            result[j] = result[j] ^ gf_mul(divisor[j].to_u64(), factor).to_u8()
+        }
+    }
+    result
+}
+
+priv fn final_codewords(data: [u8], level: Level, version: u64) -> Vec<u8> {
+    let dat = data_bytes(data, level, version)
+    let ecc_len = ecc_per_block(version, level)
+    let blocks = num_blocks(version, level)
+    let raw = raw_data_modules(version) / 8
+    let short_block_len = raw / blocks
+    let long_blocks = raw % blocks
+    let divisor = rs_divisor(ecc_len)
+    let block_data = Vec<Vec<u8>>.new()
+    let block_ecc = Vec<Vec<u8>>.new()
+    let k: u64 = 0
+    for i in 0..blocks {
+        let dat_len = short_block_len - ecc_len + if i >= blocks - long_blocks { 1 } else { 0 }
+        let block = dat.slice(k, k + dat_len)
+        block_ecc.push(rs_remainder(block.view_of(), divisor.view_of()))
+        block_data.push(move block)
+        k = k + dat_len
+    }
+    let out = Vec<u8>.new()
+    let max_dat = short_block_len - ecc_len + 1
+    for i in 0..max_dat {
+        for b in 0..blocks {
+            if i < block_data[b].len() { out.push(block_data[b][i]) }
+        }
+    }
+    for i in 0..ecc_len {
+        for b in 0..blocks {
+            out.push(block_ecc[b][i])
+        }
+    }
+    out
+}
+
+struct Canvas {
+    size: u64,
+    modules: Vec<bool>,
+    function: Vec<bool>,
+}
+
+priv fn set_function(mut c: Canvas, x: u64, y: u64, dark: bool) {
+    c.modules[y * c.size + x] = dark
+    c.function[y * c.size + x] = true
+}
+
+priv fn draw_base(version: u64) -> Canvas {
+    let size = version * 4 + 17
+    let canvas = Canvas {
+        size: size,
+        modules: Vec<bool>.filled(size * size, false),
+        function: Vec<bool>.filled(size * size, false),
+    }
+    for i in 0..size {
+        set_function(mut canvas, 6, i, i % 2 == 0)
+        set_function(mut canvas, i, 6, i % 2 == 0)
+    }
+    draw_finder(mut canvas, 3, 3)
+    draw_finder(mut canvas, size - 4, 3)
+    draw_finder(mut canvas, 3, size - 4)
+    let centers = alignment_centers(version)
+    for a in 0..centers.len() {
+        for b in 0..centers.len() {
+            let skip = (a == 0 && b == 0) || (a == 0 && b == centers.len() - 1) || (a == centers.len() - 1 && b == 0)
+            if skip == false {
+                draw_alignment(mut canvas, centers[a], centers[b])
+            }
+        }
+    }
+    draw_format(mut canvas, level_format_bits(Level.M), 0)
+    if version >= 7 { draw_version(mut canvas, version) }
+    canvas
+}
+
+priv fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn draw_finder(mut c: Canvas, cx: u64, cy: u64) {
+    for dy in 0..9 {
+        for dx in 0..9 {
+            let xx = cx + dx
+            let yy = cy + dy
+            if xx >= 4 && yy >= 4 && xx - 4 < c.size && yy - 4 < c.size {
+                let dist = std.num.max(abs_diff(dx, 4), abs_diff(dy, 4))
+                set_function(mut c, xx - 4, yy - 4, dist != 2 && dist != 4)
+            }
+        }
+    }
+}
+
+priv fn draw_alignment(mut c: Canvas, cx: u64, cy: u64) {
+    for dy in 0..5 {
+        for dx in 0..5 {
+            let dist = std.num.max(abs_diff(dx, 2), abs_diff(dy, 2))
+            set_function(mut c, cx + dx - 2, cy + dy - 2, dist != 1)
+        }
+    }
+}
+
+priv fn level_format_bits(level: Level) -> u64 {
+    match level { Level.L => 1, Level.M => 0, Level.Q => 3, Level.H => 2 }
+}
+
+priv fn format_bits(level: Level, mask: u64) -> u64 {
+    let data = (level_format_bits(level) << 3) | mask
+    let rem = data
+    for _i in 0..10 {
+        rem = (rem << 1) ^ (((rem >> 9) & 1) * 0x537)
+    }
+    ((data << 10) | rem) ^ 0x5412
+}
+
+priv fn draw_format(mut c: Canvas, level_bits: u64, mask: u64) {
+    let level = match level_bits { 1 => Level.L, 3 => Level.Q, 2 => Level.H, _ => Level.M }
+    let bits = format_bits(level, mask)
+    for i in 0..6 {
+        set_function(mut c, 8, i, get_bit(bits, i))
+    }
+    set_function(mut c, 8, 7, get_bit(bits, 6))
+    set_function(mut c, 8, 8, get_bit(bits, 7))
+    set_function(mut c, 7, 8, get_bit(bits, 8))
+    for i in 9..15 {
+        set_function(mut c, 14 - i, 8, get_bit(bits, i))
+    }
+    for i in 0..8 {
+        set_function(mut c, c.size - 1 - i, 8, get_bit(bits, i))
+    }
+    for i in 8..15 {
+        set_function(mut c, 8, c.size - 15 + i, get_bit(bits, i))
+    }
+    set_function(mut c, 8, c.size - 8, true)
+}
+
+priv fn draw_version(mut c: Canvas, version: u64) {
+    let rem = version
+    for _i in 0..12 {
+        rem = (rem << 1) ^ (((rem >> 11) & 1) * 0x1F25)
+    }
+    let bits = (version << 12) | rem
+    for i in 0..18 {
+        let dark = get_bit(bits, i)
+        set_function(mut c, c.size - 11 + i % 3, i / 3, dark)
+        set_function(mut c, i / 3, c.size - 11 + i % 3, dark)
+    }
+}
+
+priv fn get_bit(x: u64, i: u64) -> bool {
+    ((x >> i) & 1) == 1
+}
+
+priv fn draw_codewords(mut c: Canvas, data: [u8]) {
+    let i: u64 = 0
+    let right = c.size - 1
+    loop {
+        if right < 1 { break }
+        if right == 6 { right = 5 }
+        for vert in 0..c.size {
+            for j in 0..2 {
+                let x = right - j
+                let upward = ((right + 1) & 2) == 0
+                let y = if upward { c.size - 1 - vert } else { vert }
+                if c.function[y * c.size + x] == false {
+                    let dark = if i < data.len() * 8 {
+                        get_bit(data[i / 8].to_u64(), 7 - i % 8)
+                    } else { false }
+                    c.modules[y * c.size + x] = dark
+                    i = i + 1
+                }
+            }
+        }
+        if right < 2 { break }
+        right = right - 2
+    }
+}
+
+priv fn mask_bit(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0,
+        1 => y % 2 == 0,
+        2 => x % 3 == 0,
+        3 => (x + y) % 3 == 0,
+        4 => (x / 3 + y / 2) % 2 == 0,
+        5 => (x * y) % 2 + (x * y) % 3 == 0,
+        6 => ((x * y) % 2 + (x * y) % 3) % 2 == 0,
+        _ => ((x + y) % 2 + (x * y) % 3) % 2 == 0,
+    }
+}
+
+priv fn apply_mask(mut c: Canvas, mask: u64) {
+    for y in 0..c.size {
+        for x in 0..c.size {
+            if c.function[y * c.size + x] == false && mask_bit(mask, x, y) {
+                c.modules[y * c.size + x] = c.modules[y * c.size + x] == false
+            }
+        }
+    }
+}
+
+priv fn choose_mask(mut c: Canvas, level: Level) -> u64 {
+    let best_mask: u64 = 0
+    let best_penalty: u64 = 18446744073709551615
+    for mask in 0..8 {
+        apply_mask(mut c, mask)
+        draw_format(mut c, level_format_bits(level), mask)
+        let penalty = penalty_score(c)
+        if penalty < best_penalty {
+            best_penalty = penalty
+            best_mask = mask
+        }
+        apply_mask(mut c, mask)
+    }
+    apply_mask(mut c, best_mask)
+    draw_format(mut c, level_format_bits(level), best_mask)
+    best_mask
+}
+
+priv fn penalty_score(c: Canvas) -> u64 {
+    let size = c.size
+    let score: u64 = 0
+    let dark: u64 = 0
+    for i in 0..size {
+        let row_run: u64 = 1
+        let col_run: u64 = 1
+        for j in 1..size {
+            if c.modules[i * size + j] == c.modules[i * size + j - 1] {
+                row_run = row_run + 1
+            } else {
+                if row_run >= 5 { score = score + row_run - 2 }
+                row_run = 1
+            }
+            if c.modules[j * size + i] == c.modules[(j - 1) * size + i] {
+                col_run = col_run + 1
+            } else {
+                if col_run >= 5 { score = score + col_run - 2 }
+                col_run = 1
+            }
+        }
+        if row_run >= 5 { score = score + row_run - 2 }
+        if col_run >= 5 { score = score + col_run - 2 }
+        score = score + pattern_penalty(c, i, true)
+        score = score + pattern_penalty(c, i, false)
+    }
+    for y in 1..size {
+        for x in 1..size {
+            let v = c.modules[y * size + x]
+            if v == c.modules[y * size + x - 1] && v == c.modules[(y - 1) * size + x] && v == c.modules[(y - 1) * size + x - 1] {
+                score = score + 3
+            }
+        }
+    }
+    for i in 0..(size * size) {
+        if c.modules[i] { dark = dark + 1 }
+    }
+    let total = size * size
+    let percent_x100 = dark * 100
+    let diff = if percent_x100 >= 50 * total { percent_x100 - 50 * total } else { 50 * total - percent_x100 }
+    score + 10 * (diff / (5 * total))
+}
+
+priv fn pattern_penalty(c: Canvas, line: u64, is_row: bool) -> u64 {
+    let size = c.size
+    let score: u64 = 0
+    let idx: u64 = 0
+    loop {
+        if idx + 7 > size { break }
+        if is_pattern(c, line, idx, is_row) {
+            let before = light_run(c, line, idx, is_row, true)
+            let after = light_run(c, line, idx + 7, is_row, false)
+            if idx == 0 || idx == size - 7 || before || after {
+                score = score + 40
+                idx = idx + 7
+            } else {
+                idx = idx + 4
+            }
+        } else {
+            idx = idx + 1
+        }
+    }
+    score
+}
+
+priv fn cell(c: Canvas, line: u64, pos: u64, is_row: bool) -> bool {
+    if is_row { c.modules[line * c.size + pos] } else { c.modules[pos * c.size + line] }
+}
+
+priv fn is_pattern(c: Canvas, line: u64, start: u64, is_row: bool) -> bool {
+    cell(c, line, start, is_row)
+        && cell(c, line, start + 1, is_row) == false
+        && cell(c, line, start + 2, is_row)
+        && cell(c, line, start + 3, is_row)
+        && cell(c, line, start + 4, is_row)
+        && cell(c, line, start + 5, is_row) == false
+        && cell(c, line, start + 6, is_row)
+}
+
+priv fn light_run(c: Canvas, line: u64, pos: u64, is_row: bool, before: bool) -> bool {
+    if before {
+        let from = if pos >= 4 { pos - 4 } else { 0 }
+        for i in from..pos {
+            if cell(c, line, i, is_row) { return false }
+        }
+        true
+    } else {
+        let to = std.num.min(pos + 4, c.size)
+        for i in pos..to {
+            if cell(c, line, i, is_row) { return false }
+        }
+        true
+    }
+}
+priv fn ecc_per_block(version: u64, level: Level) -> u64 {
+    match level {
+        Level.L => match version { 1 => 7, 2 => 10, 3 => 15, 4 => 20, 5 => 26, 6 => 18, 7 => 20, 8 => 24, 9 => 30, 10 => 18, _ => 0 },
+        Level.M => match version { 1 => 10, 2 => 16, 3 => 26, 4 => 18, 5 => 24, 6 => 16, 7 => 18, 8 => 22, 9 => 22, 10 => 26, _ => 0 },
+        Level.Q => match version { 1 => 13, 2 => 22, 3 => 18, 4 => 26, 5 => 18, 6 => 24, 7 => 18, 8 => 22, 9 => 20, 10 => 24, _ => 0 },
+        Level.H => match version { 1 => 17, 2 => 28, 3 => 22, 4 => 16, 5 => 22, 6 => 28, 7 => 26, 8 => 26, 9 => 24, 10 => 28, _ => 0 },
+    }
+}
+priv fn num_blocks(version: u64, level: Level) -> u64 {
+    match level {
+        Level.L => match version { 1 => 1, 2 => 1, 3 => 1, 4 => 1, 5 => 1, 6 => 2, 7 => 2, 8 => 2, 9 => 2, 10 => 4, _ => 0 },
+        Level.M => match version { 1 => 1, 2 => 1, 3 => 1, 4 => 2, 5 => 2, 6 => 4, 7 => 4, 8 => 4, 9 => 5, 10 => 5, _ => 0 },
+        Level.Q => match version { 1 => 1, 2 => 1, 3 => 2, 4 => 2, 5 => 4, 6 => 4, 7 => 6, 8 => 6, 9 => 8, 10 => 8, _ => 0 },
+        Level.H => match version { 1 => 1, 2 => 1, 3 => 2, 4 => 4, 5 => 4, 6 => 4, 7 => 5, 8 => 6, 9 => 8, 10 => 8, _ => 0 },
+    }
+}
+priv fn alignment_centers(version: u64) -> Vec<u64> {
+    let v = Vec<u64>.new()
+    match version {
+        2 => { v.push(6); v.push(18) },
+        3 => { v.push(6); v.push(22) },
+        4 => { v.push(6); v.push(26) },
+        5 => { v.push(6); v.push(30) },
+        6 => { v.push(6); v.push(34) },
+        7 => { v.push(6); v.push(22); v.push(38) },
+        8 => { v.push(6); v.push(24); v.push(42) },
+        9 => { v.push(6); v.push(26); v.push(46) },
+        10 => { v.push(6); v.push(28); v.push(50) },
+        _ => { }
+    }
+    v
+}

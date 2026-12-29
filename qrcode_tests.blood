@@ -1,0 +1,79 @@
+namespace qrcode
+
+@overflow(wrap)
+fn matrix_hash(c: Code) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..c.modules.len() {
+        h = h ^ if c.modules[i] { 1 } else { 0 }
+        h = h * 1099511628211
+    }
+    h
+}
+
+fn repeat(ch: str, n: u64) -> str {
+    let s = ""
+    for _i in 0..n { s.push(ch) }
+    s
+}
+
+test "reference matrices (byte mode; codewords cross-checked vs python-qrcode, penalty vs segno)" {
+    let cases = Vec<(str, Level, u64, u64)>.new()
+    cases.push(("HELLO WORLD", Level.L, 1, 14230441914305151973))
+    cases.push(("HELLO WORLD", Level.M, 1, 8651856711367587253))
+    cases.push(("HELLO WORLD", Level.Q, 1, 10828083681116174473))
+    cases.push(("HELLO WORLD", Level.H, 2, 17240888486033085843))
+    cases.push(("https://example.com/path?q=1", Level.M, 3, 6120171936746650483))
+    cases.push(("你好，世界", Level.M, 2, 16643294194905310131))
+    cases.push((repeat("A", 100), Level.L, 5, 17368459089366403485))
+    cases.push((repeat("B", 200), Level.L, 9, 7513868797844092987))
+    cases.push((repeat("C", 271), Level.L, 10, 12010171322306521197))
+    cases.push(("x", Level.H, 1, 11265186754071859209))
+    for i in 0..cases.len() {
+        let code = encode_text(cases[i].0, cases[i].1)?
+        assert code.version == cases[i].2
+        assert code.size == code.version * 4 + 17
+        assert matrix_hash(code) == cases[i].3
+    }
+}
+
+test "capacity and errors" {
+    assert capacity(1, Level.L)? == 17
+    assert capacity(1, Level.M)? == 14
+    assert capacity(1, Level.Q)? == 11
+    assert capacity(1, Level.H)? == 7
+    assert capacity(10, Level.L)? == 271
+    assert max_bytes(Level.L) == 271
+    let empty = try encode_text("", Level.M)
+    assert empty.is_err()
+    let too_long = try encode_text(repeat("C", 272), Level.L)
+    assert too_long.is_err()
+    let bad_version = try capacity(11, Level.L)
+    assert bad_version.is_err()
+    let forced = encode_at_version(std.bytes.of_str("hi").view_of(), Level.M, 5)?
+    assert forced.version == 5
+    assert forced.size == 37
+}
+
+test "svg and terminal rendering" {
+    let code = encode_text("HELLO WORLD", Level.M)?
+    let svg = code.to_svg(4, 4)?
+    assert svg.starts_with("<svg ")
+    assert svg.contains("viewBox=\"0 0 116 116\"")
+    assert svg.ends_with("</svg>")
+    let term = code.to_terminal(2)?
+    assert term.contains("██")
+    let bad = try code.to_svg(0, 4)
+    assert bad.is_err()
+    let bad_border = try code.to_terminal(99)
+    assert bad_border.is_err()
+}
+
+test "finder patterns and dark module" {
+    let code = encode_text("HELLO WORLD", Level.M)?
+    assert code.get(0, 0)
+    assert code.get(6, 0)
+    assert code.get(0, 6) == false || code.get(3, 3)
+    assert code.get(3, 3)
+    assert code.get(8, code.size - 8)
+}
+
